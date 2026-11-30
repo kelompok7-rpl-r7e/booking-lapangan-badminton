@@ -1,0 +1,160 @@
+<?php
+
+namespace App\Http\Controllers\Pelanggan;
+
+use App\Http\Controllers\Controller;
+use App\Models\Booking;
+use App\Models\Notifikasi;
+use App\Models\Pembayaran;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Storage;
+
+class CheckoutController extends Controller
+{
+    public function show($id)
+    {
+        $booking = Booking::with(['lapangan.pengelola', 'pembayaran'])->findOrFail($id);
+
+        if ((int) $booking->id_pelanggan !== (int) Auth::id()) {
+            abort(403, 'Akses tidak diizinkan.');
+        }
+
+        if ($booking->status === 'Pending' && $booking->batas_bayar && now()->greaterThan($booking->batas_bayar)) {
+            $booking->update(['status' => 'Expired']);
+            Pembayaran::where('id_booking', $booking->id)
+                ->where('status', 'Pending')
+                ->update(['status' => 'Expired']);
+
+            Notifikasi::kirim(
+                $booking->id_pelanggan,
+                'Batas Pembayaran Berakhir',
+                "Pesanan {$booking->kode_booking} telah kedaluwarsa karena melebihi batas waktu 15 menit.",
+                'warning',
+                route('pelanggan.dashboard'),
+                $booking->id
+            );
+        }
+
+        $remainingSeconds = 0;
+        if ($booking->status === 'Pending' && $booking->batas_bayar) {
+            $remainingSeconds = max(0, (int) now()->diffInSeconds($booking->batas_bayar, false));
+        }
+
+        return view('pelanggan.checkout', compact('booking', 'remainingSeconds'));
+    }
+
+    public function uploadTransfer(Request $request, $id)
+    {
+        $booking = Booking::with(['lapangan', 'pembayaran'])->findOrFail($id);
+
+        if ((int) $booking->id_pelanggan !== (int) Auth::id()) {
+            abort(403, 'Akses tidak diizinkan.');
+        }
+
+        if ($booking->status !== 'Pending') {
+            return back()->with('error', 'Pesanan tidak dalam status menunggu pembayaran.');
+        }
+
+        if ($booking->batas_bayar && now()->greaterThan($booking->batas_bayar)) {
+            $booking->update(['status' => 'Expired']);
+            Pembayaran::where('id_booking', $booking->id)
+                ->where('status', 'Pending')
+                ->update(['status' => 'Expired']);
+
+            return back()->with('error', 'Waktu pembayaran telah habis (Expired). Slot lapangan telah dilepaskan kembali.');
+        }
+
+        $request->validate([
+            'payment_method' => 'required|string',
+            'payment_proof' => 'required|file|mimes:jpg,jpeg,png,pdf|max:5120',
+        ]);
+
+        $path = $request->file('payment_proof')->store('bukti-bayar', 'public');
+
+        $metodeMap = [
+            'QRIS' => 'E-Wallet',
+            'E-Wallet' => 'E-Wallet',
+            'Virtual Account' => 'Virtual Account',
+            'Transfer Manual' => 'Transfer Manual',
+        ];
+        $metode = $metodeMap[$request->payment_method] ?? 'Transfer Manual';
+
+        Pembayaran::updateOrCreate(
+            ['id_booking' => $booking->id],
+            [
+                'metode' => $metode,
+                'jumlah' => $booking->total_harga,
+                'status' => 'Menunggu Verifikasi',
+                'bukti_bayar' => $path,
+                'waktu_bayar' => now(),
+            ]
+        );
+
+        Notifikasi::kirim(
+            $booking->id_pelanggan,
+            'Bukti Pembayaran Terkirim',
+            "Bukti bayar untuk pesanan {$booking->kode_booking} berhasil diunggah dan menunggu verifikasi pengelola.",
+            'info',
+            route('pelanggan.riwayat'),
+            $booking->id
+        );
+
+        if ($booking->lapangan && $booking->lapangan->id_pengelola) {
+            Notifikasi::kirim(
+                $booking->lapangan->id_pengelola,
+                'Verifikasi Pembayaran Baru',
+                "Ada bukti pembayaran baru untuk pesanan {$booking->kode_booking} yang perlu diverifikasi.",
+                'info',
+                route('pengelola.verifikasi'),
+                $booking->id
+            );
+        }
+
+        return redirect()->route('pelanggan.riwayat')
+            ->with('success', 'Bukti pembayaran berhasil dikirim. Menunggu verifikasi pengelola.');
+    }
+
+    public function payOnline(Request $request, $id)
+    {
+        $booking = Booking::with(['lapangan', 'pembayaran'])->findOrFail($id);
+
+        if ((int) $booking->id_pelanggan !== (int) Auth::id()) {
+            abort(403, 'Akses tidak diizinkan.');
+        }
+
+        if ($booking->status !== 'Pending') {
+            return back()->with('error', 'Pesanan tidak dapat dibayar.');
+        }
+
+        if ($booking->batas_bayar && now()->greaterThan($booking->batas_bayar)) {
+            $booking->update(['status' => 'Expired']);
+            return back()->with('error', 'Waktu pembayaran telah habis.');
+        }
+
+        $booking->update(['status' => 'Confirmed']);
+
+        Pembayaran::updateOrCreate(
+            ['id_booking' => $booking->id],
+            [
+                'metode' => $request->input('channel', 'Virtual Account'),
+                'jumlah' => $booking->total_harga,
+                'status' => 'Terverifikasi',
+                'waktu_bayar' => now(),
+            ]
+        );
+
+        Notifikasi::kirim(
+            $booking->id_pelanggan,
+            'Pembayaran Berhasil & Terkonfirmasi',
+            "Pembayaran pesanan {$booking->kode_booking} telah berhasil. Jadwal main Anda sudah terkonfirmasi.",
+            'success',
+            route('pelanggan.riwayat'),
+            $booking->id
+        );
+
+        return redirect()->route('pelanggan.riwayat')
+            ->with('success', 'Pembayaran berhasil! Booking Anda sudah terkonfirmasi.');
+    }
+}
