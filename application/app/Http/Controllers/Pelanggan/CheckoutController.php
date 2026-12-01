@@ -6,10 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Models\Booking;
 use App\Models\Notifikasi;
 use App\Models\Pembayaran;
-use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Storage;
 
 class CheckoutController extends Controller
 {
@@ -66,12 +64,23 @@ class CheckoutController extends Controller
             return back()->with('error', 'Waktu pembayaran telah habis (Expired). Slot lapangan telah dilepaskan kembali.');
         }
 
+        $paymentMethod = $request->input('payment_method')
+            ?? $request->input('metode_pembayaran')
+            ?? 'Transfer Manual';
+        $request->merge(['payment_method' => $paymentMethod]);
+
+        $fileKey = $request->hasFile('payment_proof') ? 'payment_proof' : 'bukti_bayar';
+
         $request->validate([
             'payment_method' => 'required|string',
-            'payment_proof' => 'required|file|mimes:jpg,jpeg,png,pdf|max:5120',
+            $fileKey => 'required|file|mimes:jpg,jpeg,png,pdf|max:5120',
+        ], [
+            $fileKey . '.required' => 'Bukti pembayaran wajib diunggah.',
+            $fileKey . '.mimes' => 'Format bukti pembayaran harus JPG, JPEG, PNG, atau PDF.',
+            $fileKey . '.max' => 'Ukuran file bukti pembayaran maksimal 5 MB.',
         ]);
 
-        $path = $request->file('payment_proof')->store('bukti-bayar', 'public');
+        $path = $request->file($fileKey)->store('bukti-bayar', 'public');
 
         $metodeMap = [
             'QRIS' => 'E-Wallet',
@@ -79,7 +88,7 @@ class CheckoutController extends Controller
             'Virtual Account' => 'Virtual Account',
             'Transfer Manual' => 'Transfer Manual',
         ];
-        $metode = $metodeMap[$request->payment_method] ?? 'Transfer Manual';
+        $metode = $metodeMap[$paymentMethod] ?? 'Transfer Manual';
 
         Pembayaran::updateOrCreate(
             ['id_booking' => $booking->id],
@@ -138,7 +147,7 @@ class CheckoutController extends Controller
         Pembayaran::updateOrCreate(
             ['id_booking' => $booking->id],
             [
-                'metode' => $request->input('channel', 'Virtual Account'),
+                'metode' => $request->input('channel') ?? $request->input('metode_pembayaran') ?? 'Virtual Account',
                 'jumlah' => $booking->total_harga,
                 'status' => 'Terverifikasi',
                 'waktu_bayar' => now(),
