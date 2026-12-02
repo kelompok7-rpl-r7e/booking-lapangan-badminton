@@ -142,17 +142,22 @@ class CheckoutController extends Controller
             return back()->with('error', 'Waktu pembayaran telah habis.');
         }
 
-        $booking->update(['status' => 'Confirmed']);
+        $rawMetode = $request->input('channel') ?? $request->input('metode_pembayaran') ?? 'Virtual Account';
+        $metode = (stripos($rawMetode, 'e-wallet') !== false || stripos($rawMetode, 'qris') !== false)
+            ? 'E-Wallet'
+            : ((stripos($rawMetode, 'manual') !== false) ? 'Transfer Manual' : 'Virtual Account');
 
         Pembayaran::updateOrCreate(
             ['id_booking' => $booking->id],
             [
-                'metode' => $request->input('channel') ?? $request->input('metode_pembayaran') ?? 'Virtual Account',
+                'metode' => $metode,
                 'jumlah' => $booking->total_harga,
                 'status' => 'Terverifikasi',
                 'waktu_bayar' => now(),
             ]
         );
+
+        $booking->update(['status' => 'Confirmed']);
 
         Notifikasi::kirim(
             $booking->id_pelanggan,
